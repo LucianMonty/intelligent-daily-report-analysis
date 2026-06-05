@@ -1,0 +1,45 @@
+# Binaries
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Build output
+dist/
+
+# Go test cache and coverage
+*.test
+*.out
+coverage.html
+
+# Dependency vendor dir (if not vendoring)
+vendor/
+
+# Config with credentials
+config.yaml
+config.local.yaml
+*.secret.yaml
+.env
+.env.*
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
