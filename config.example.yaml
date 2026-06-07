@@ -1,0 +1,52 @@
+feishu:
+  app_id: "cli_xxxxxxxxxxxxxxxx"
+  app_secret: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  verification_token: "xxxxxxxxxxxxxxxxxxxxxxxx"
+  encrypt_key: ""                  # optional; must match what is set in the developer console
+  report_chat_id: "oc_xxxxxxxxxx"  # group chat to post weekly reports to
+  monitored_chat_ids:              # collect messages only from these chats; leave empty to collect from all
+    - "oc_xxxxxxxxxx"              # e.g. the daily-standup group chat ID
+
+# ── LLM backend ──────────────────────────────────────────────────────────────
+# provider: "anthropic"  →  Anthropic Messages API
+# provider: "openai"     →  OpenAI Chat Completions API or any compatible endpoint
+#
+# OpenAI-compatible examples:
+#   DeepSeek : base_url: "https://api.deepseek.com/v1"          model: "deepseek-chat"
+#   Qwen     : base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"  model: "qwen-plus"
+#   Ollama   : base_url: "http://localhost:11434/v1"             model: "llama3"  api_key: "ollama"
+# ─────────────────────────────────────────────────────────────────────────────
+llm:
+  provider: "anthropic"
+  api_key: "sk-ant-..."
+  model: "claude-sonnet-4-6"
+  base_url: ""        # leave empty to use the provider's default endpoint
+  max_tokens: 4096    # default: 4096
+
+# ── Custom Skills ─────────────────────────────────────────────────────────────
+# Each skill runs concurrently with the built-in weekly report.
+# system_prompt: what you want the LLM to produce from that week's messages.
+# Output is appended to the report as a separate Markdown section.
+# Remove a skill entry to disable it.
+# ─────────────────────────────────────────────────────────────────────────────
+skills:
+  - name: "事故复盘"
+    system_prompt: |
+      分析以下工作消息，识别本周发生的故障、事故或严重 Bug。
+      以 Markdown 表格返回，列：事故描述 | 影响范围 | 处理结果 | 负责人。
+      如果本周没有事故，返回"本周无事故"。
+
+  - name: "技术债务"
+    system_prompt: |
+      识别消息中提到的技术债务、待优化项、TODO 或 FIXME。
+      以 Markdown 列表返回，每条格式：**描述** — 提及人。
+      如果没有相关内容，返回"本周未提及技术债务"。
+
+schedule:
+  report_day: "friday"   # day of week to post the weekly report
+  report_time: "18:00"   # 24h local time
+  timezone: "Asia/Shanghai"
+
+storage:
+  driver: "sqlite"
+  dsn: "./data/reports.db"
