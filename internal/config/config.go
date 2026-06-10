@@ -7,11 +7,16 @@ import (
 )
 
 type Config struct {
+	Server   ServerConfig   `yaml:"server"`
 	Feishu   FeishuConfig   `yaml:"feishu"`
 	LLM      LLMConfig      `yaml:"llm"`
 	Skills   []SkillConfig  `yaml:"skills"`
 	Schedule ScheduleConfig `yaml:"schedule"`
 	Storage  StorageConfig  `yaml:"storage"`
+}
+
+type ServerConfig struct {
+	Addr string `yaml:"addr"` // default: ":8080"
 }
 
 type FeishuConfig struct {

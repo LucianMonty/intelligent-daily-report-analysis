@@ -1,3 +1,6 @@
+server:
+  addr: ":8080"   # HTTP listen address
+
 feishu:
   app_id: "cli_xxxxxxxxxxxxxxxx"
   app_secret: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
@@ -48,5 +51,8 @@ schedule:
   timezone: "Asia/Shanghai"
 
 storage:
-  driver: "sqlite"
+  driver: "sqlite"          # "sqlite" or "postgres"
   dsn: "./data/reports.db"
+  # Postgres example:
+  # driver: "postgres"
+  # dsn: "host=localhost user=postgres password=secret dbname=reports sslmode=disable"

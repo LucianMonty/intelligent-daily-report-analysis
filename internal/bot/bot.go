@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +37,6 @@ type feishuHeader struct {
 }
 
 // feishuMsgEvent matches the `event` body of im.message.receive_v1.
-// Sender does NOT carry a display name; names are resolved via the Contact API.
 type feishuMsgEvent struct {
 	Sender  feishuSender  `json:"sender"`
 	Message feishuMessage `json:"message"`
@@ -56,12 +56,62 @@ type feishuMessage struct {
 	ChatID      string `json:"chat_id"`
 	ChatType    string `json:"chat_type"`
 	MessageType string `json:"message_type"`
-	Content     string `json:"content"` // inner JSON, e.g. {"text":"..."}
+	Content     string `json:"content"` // inner JSON, e.g. {"text":"..."} or post body
 	CreateTime  string `json:"create_time"`
 }
 
+// ---------- message content types ----------
+
 type feishuTextContent struct {
 	Text string `json:"text"`
+}
+
+// feishuPostContent is the content JSON for message_type == "post".
+// Feishu sends either zh_cn or en_us (or both); we prefer zh_cn.
+type feishuPostContent struct {
+	ZhCn *feishuPostLang `json:"zh_cn"`
+	EnUs *feishuPostLang `json:"en_us"`
+}
+
+type feishuPostLang struct {
+	Title   string              `json:"title"`
+	Content [][]feishuPostBlock `json:"content"`
+}
+
+type feishuPostBlock struct {
+	Tag  string `json:"tag"`
+	Text string `json:"text"`
+}
+
+// extractPostText extracts plain text from a Feishu rich-text (post) message.
+// It concatenates text/link blocks line by line, prefixed by the title if present.
+func extractPostText(content string) (string, error) {
+	var pc feishuPostContent
+	if err := json.Unmarshal([]byte(content), &pc); err != nil {
+		return "", fmt.Errorf("unmarshal post: %w", err)
+	}
+	lang := pc.ZhCn
+	if lang == nil {
+		lang = pc.EnUs
+	}
+	if lang == nil {
+		return "", fmt.Errorf("post content has no language variant")
+	}
+
+	var sb strings.Builder
+	if lang.Title != "" {
+		sb.WriteString(lang.Title)
+		sb.WriteString("\n")
+	}
+	for _, line := range lang.Content {
+		for _, block := range line {
+			if block.Tag == "text" || block.Tag == "a" {
+				sb.WriteString(block.Text)
+			}
+		}
+		sb.WriteString("\n")
+	}
+	return strings.TrimSpace(sb.String()), nil
 }
 
 // ---------- Bot ----------
@@ -104,7 +154,7 @@ func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Decrypt if encrypt_key is configured
+	// Decrypt if encrypt_key is configured.
 	if b.encryptKey != "" {
 		body, err = b.decryptPayload(body)
 		if err != nil {
@@ -114,7 +164,7 @@ func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// URL verification handshake (sent once when registering the webhook)
+	// URL verification handshake (sent once when registering the webhook).
 	var challenge struct {
 		Challenge string `json:"challenge"`
 		Token     string `json:"token"`
@@ -136,14 +186,13 @@ func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify token on every event
+	// Verify token on every event.
 	if b.verToken != "" && event.Header.Token != b.verToken {
 		http.Error(w, "invalid token", http.StatusUnauthorized)
 		return
 	}
 
 	// ACK immediately — Feishu retries if it doesn't see 200 within 3 s.
-	// Processing happens after the write.
 	w.WriteHeader(http.StatusOK)
 
 	if event.Header.EventType != "im.message.receive_v1" {
@@ -157,10 +206,6 @@ func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	msg := event.Event.Message
 
-	if msg.MessageType != "text" {
-		return
-	}
-
 	// Only collect from explicitly configured chats; empty list = accept all.
 	if len(b.monitoredChats) > 0 {
 		if _, ok := b.monitoredChats[msg.ChatID]; !ok {
@@ -168,9 +213,23 @@ func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var tc feishuTextContent
-	if err := json.Unmarshal([]byte(msg.Content), &tc); err != nil {
-		log.Printf("bot: parse text content: %v", err)
+	// Extract plain text from supported message types.
+	var text string
+	switch msg.MessageType {
+	case "text":
+		var tc feishuTextContent
+		if err := json.Unmarshal([]byte(msg.Content), &tc); err != nil {
+			log.Printf("bot: parse text content: %v", err)
+			return
+		}
+		text = tc.Text
+	case "post":
+		text, err = extractPostText(msg.Content)
+		if err != nil {
+			log.Printf("bot: parse post content: %v", err)
+			return
+		}
+	default:
 		return
 	}
 
@@ -181,12 +240,30 @@ func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := b.collector.Ingest(r.Context(), collector.IncomingMessage{
 		AuthorID:   openID,
 		AuthorName: authorName,
-		Content:    tc.Text,
+		Content:    text,
 		ChatID:     msg.ChatID,
 		MsgType:    msg.MessageType,
 	}); err != nil {
 		log.Printf("bot: ingest: %v", err)
 	}
+}
+
+// SendDirectMessage sends a text message directly to a user by open_id.
+func (b *Bot) SendDirectMessage(ctx context.Context, openID, text string) error {
+	content, _ := json.Marshal(map[string]string{"text": text})
+	_, err := b.client.Im.Message.Create(ctx,
+		larkim.NewCreateMessageReqBuilder().
+			ReceiveIdType(larkim.CreateMessageV1ReceiveIDTypeOpenId).
+			Body(larkim.NewCreateMessageReqBodyBuilder().
+				ReceiveId(openID).
+				MsgType(larkim.MsgTypeText).
+				Content(string(content)).
+				Build()).
+			Build())
+	if err != nil {
+		return fmt.Errorf("send direct message: %w", err)
+	}
+	return nil
 }
 
 // SendMessage posts a text message to the given Feishu group chat.
@@ -280,7 +357,7 @@ func (b *Bot) decryptPayload(body []byte) ([]byte, error) {
 	iv, ciphertext := raw[:aes.BlockSize], raw[aes.BlockSize:]
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(ciphertext, ciphertext)
 
-	// Remove PKCS7 padding
+	// Remove PKCS7 padding.
 	if len(ciphertext) == 0 {
 		return nil, fmt.Errorf("empty plaintext")
 	}

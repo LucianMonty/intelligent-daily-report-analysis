@@ -31,14 +31,25 @@ const reportTemplate = `# 周报 {{.WeekRange}}
 | {{.Problem}} | {{.Solution}} | {{.MentionedBy}} |
 {{- end}}`
 
+const userReportTemplate = `# {{.AuthorName}} 个人周报 {{.WeekRange}}
+{{range .Items}}- {{.}}
+{{end}}`
+
 type RenderInput struct {
 	WeekRange    string
 	Report       *analyzer.Report
 	SkillResults []skill.Result // custom skill outputs appended after the main report
 }
 
+type UserRenderInput struct {
+	WeekRange  string
+	AuthorName string
+	Items      []string
+}
+
 type Reporter struct {
-	tmpl *template.Template
+	tmpl     *template.Template
+	userTmpl *template.Template
 }
 
 func New() (*Reporter, error) {
@@ -46,7 +57,11 @@ func New() (*Reporter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reporter{tmpl: tmpl}, nil
+	userTmpl, err := template.New("user-report").Parse(userReportTemplate)
+	if err != nil {
+		return nil, err
+	}
+	return &Reporter{tmpl: tmpl, userTmpl: userTmpl}, nil
 }
 
 func (r *Reporter) Render(input RenderInput) (string, error) {
@@ -64,5 +79,13 @@ func (r *Reporter) Render(input RenderInput) (string, error) {
 		fmt.Fprintf(&buf, "\n\n---\n\n## %s\n\n%s", res.Name, res.Output)
 	}
 
+	return strings.TrimSpace(buf.String()), nil
+}
+
+func (r *Reporter) RenderUser(input UserRenderInput) (string, error) {
+	var buf bytes.Buffer
+	if err := r.userTmpl.Execute(&buf, input); err != nil {
+		return "", err
+	}
 	return strings.TrimSpace(buf.String()), nil
 }
