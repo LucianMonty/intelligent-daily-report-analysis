@@ -17,9 +17,12 @@ func TestRender_BasicReport(t *testing.T) {
 	}
 
 	report := &analyzer.Report{
-		Members: []analyzer.MemberSummary{
-			{Name: "Alice", Items: []string{"完成登录模块", "修复空指针异常"}},
-			{Name: "Bob", Items: []string{"部署到测试环境"}},
+		Projects: []analyzer.ProjectSummary{
+			{
+				Name:    "用户认证系统",
+				Members: []string{"Alice", "Bob"},
+				Items:   []string{"完成登录模块", "修复空指针异常", "部署到测试环境"},
+			},
 		},
 		Glossary: []analyzer.GlossaryItem{
 			{Term: "NPE", Definition: "Null Pointer Exception"},
@@ -39,6 +42,7 @@ func TestRender_BasicReport(t *testing.T) {
 
 	for _, want := range []string{
 		"2026-06-01 ~ 2026-06-07",
+		"用户认证系统",
 		"Alice",
 		"Bob",
 		"完成登录模块",
@@ -47,6 +51,35 @@ func TestRender_BasicReport(t *testing.T) {
 		"Null Pointer Exception",
 		"空指针",
 		"加了非空检查",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("rendered output missing %q", want)
+		}
+	}
+}
+
+func TestRenderUser_ProjectGrouped(t *testing.T) {
+	rep, err := reporter.New()
+	if err != nil {
+		t.Fatalf("reporter.New: %v", err)
+	}
+
+	text, err := rep.RenderUser(reporter.UserRenderInput{
+		WeekRange:  "2026-06-01 ~ 2026-06-07",
+		AuthorName: "Alice",
+		Projects: []analyzer.UserProjectGroup{
+			{Name: "认证系统", Items: []string{"完成登录模块", "修复token验证"}},
+			{Name: "订单服务", Items: []string{"优化查询性能"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderUser: %v", err)
+	}
+
+	for _, want := range []string{
+		"Alice", "2026-06-01 ~ 2026-06-07",
+		"认证系统", "完成登录模块", "修复token验证",
+		"订单服务", "优化查询性能",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("rendered output missing %q", want)
@@ -89,7 +122,6 @@ func TestRender_SkillErrorShown(t *testing.T) {
 			{Name: "失败的技能", Err: errors.New("timeout")},
 		},
 	})
-	// reporter itself should not error even if a skill errored
 	if err != nil {
 		t.Fatalf("Render should not error on skill failure: %v", err)
 	}

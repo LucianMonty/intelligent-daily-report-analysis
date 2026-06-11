@@ -19,6 +19,7 @@ import (
 	"intelligent-daily-report-analysis/internal/collector"
 	"intelligent-daily-report-analysis/internal/config"
 	"intelligent-daily-report-analysis/internal/llm"
+	"intelligent-daily-report-analysis/internal/refresher"
 	"intelligent-daily-report-analysis/internal/reporter"
 	"intelligent-daily-report-analysis/internal/skill"
 	"intelligent-daily-report-analysis/internal/storage"
@@ -61,11 +62,12 @@ func main() {
 	feishuBot := bot.New(
 		cfg.Feishu.AppID,
 		cfg.Feishu.AppSecret,
-		cfg.Feishu.VerificationToken,
-		cfg.Feishu.EncryptKey,
 		cfg.Feishu.MonitoredChatIDs,
 		col,
 	)
+	// resolver is the single source of truth for openID → display name.
+	resolver := feishuBot.Resolver()
+	ref := refresher.New(feishuBot.Client(), store)
 
 	loc, err := time.LoadLocation(cfg.Schedule.Timezone)
 	if err != nil {
@@ -81,13 +83,24 @@ func main() {
 			return "", fmt.Errorf("list messages: %w", err)
 		}
 
+		// Seed the resolver from stored names so it can resolve IDs that
+		// haven't been seen in the current process lifetime.
+		for _, m := range msgs {
+			resolver.Seed(m.AuthorID, m.AuthorName)
+		}
+
+		// Refresh content for any messages edited since they were collected.
+		ref.Refresh(ctx, msgs)
+
+		nameFor := func(id string) string { return resolver.Resolve(ctx, id) }
+
 		type builtinResult struct {
 			report *analyzer.Report
 			err    error
 		}
 		builtinCh := make(chan builtinResult, 1)
 		go func() {
-			r, e := ana.Analyze(ctx, msgs)
+			r, e := ana.Analyze(ctx, msgs, nameFor)
 			builtinCh <- builtinResult{r, e}
 		}()
 
@@ -119,8 +132,10 @@ func main() {
 		return text, nil
 	}
 
-	// runUserReports generates and sends per-user reports for [from, to].
-	runUserReports := func(ctx context.Context, from, to time.Time) error {
+	// runUserReports generates and saves per-user reports for [from, to].
+	// When send is true the report is also delivered to the user via Feishu DM
+	// (used by the scheduled cron job). Manual web-triggered calls pass false.
+	runUserReports := func(ctx context.Context, from, to time.Time, send bool) error {
 		weekRange := from.Format("2006-01-02") + " ~ " + to.Format("2006-01-02")
 		now := time.Now().In(loc)
 
@@ -129,12 +144,23 @@ func main() {
 			return fmt.Errorf("list messages: %w", err)
 		}
 
+		// Seed stored names so the resolver has a warm starting point.
+		for _, m := range msgs {
+			resolver.Seed(m.AuthorID, m.AuthorName)
+		}
+
+		// Refresh content for any messages edited since they were collected.
+		ref.Refresh(ctx, msgs)
+
 		var wg sync.WaitGroup
 		for authorID, authorMsgs := range groupByAuthor(msgs) {
 			wg.Add(1)
 			go func(aid string, aMsgs []*storage.Message) {
 				defer wg.Done()
-				userReport, err := ana.AnalyzeUser(ctx, aMsgs)
+				// Re-resolve at generation time so stale fallback names stored
+				// in the database are not used in the report.
+				authorName := resolver.Resolve(ctx, aid)
+				userReport, err := ana.AnalyzeUser(ctx, aMsgs, authorName)
 				if err != nil {
 					log.Printf("analyze user %s: %v", aid, err)
 					return
@@ -142,7 +168,7 @@ func main() {
 				userText, err := rep.RenderUser(reporter.UserRenderInput{
 					WeekRange:  weekRange,
 					AuthorName: userReport.AuthorName,
-					Items:      userReport.Items,
+					Projects:   userReport.Projects,
 				})
 				if err != nil {
 					log.Printf("render user report %s: %v", aid, err)
@@ -158,8 +184,10 @@ func main() {
 				}); saveErr != nil {
 					log.Printf("save user report %s: %v", aid, saveErr)
 				}
-				if err := feishuBot.SendDirectMessage(ctx, aid, userText); err != nil {
-					log.Printf("send user report to %s: %v", aid, err)
+				if send {
+					if err := feishuBot.SendDirectMessage(ctx, aid, userText); err != nil {
+						log.Printf("send user report to %s: %v", aid, err)
+					}
 				}
 			}(authorID, authorMsgs)
 		}
@@ -188,20 +216,31 @@ func main() {
 			log.Printf("weekly report (no chat_id configured):\n%s", text)
 		}
 
-		if err := runUserReports(ctx, weekStart, now); err != nil {
+		if err := runUserReports(ctx, weekStart, now, true); err != nil {
 			log.Printf("user reports: %v", err)
 		}
 	})
 	c.Start()
 	defer c.Stop()
 
+	// Start Feishu long connection in background; reconnects automatically.
+	go func() {
+		if err := feishuBot.Start(context.Background()); err != nil {
+			log.Printf("feishu bot: %v", err)
+		}
+	}()
+
 	mux := http.NewServeMux()
-	mux.Handle("/webhook/feishu", feishuBot)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	webHandler := web.New(store, runReport, runUserReports, loc)
+	// Web-triggered user-report generation does not send via Feishu DM;
+	// reports are saved to the database and visible in the UI only.
+	webUserGenerator := func(ctx context.Context, from, to time.Time) error {
+		return runUserReports(ctx, from, to, false)
+	}
+	webHandler := web.New(store, runReport, webUserGenerator, loc)
 	webHandler.RegisterRoutes(mux)
 
 	addr := cfg.Server.Addr

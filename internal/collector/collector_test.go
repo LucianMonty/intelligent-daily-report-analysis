@@ -18,6 +18,7 @@ func (m *mockStore) SaveMessage(_ context.Context, msg *storage.Message) error {
 	m.saved = append(m.saved, msg)
 	return nil
 }
+func (m *mockStore) UpdateMessageContent(_ context.Context, _, _ string) error { return nil }
 func (m *mockStore) ListMessages(_ context.Context, _, _ time.Time) ([]*storage.Message, error) {
 	return m.saved, nil
 }

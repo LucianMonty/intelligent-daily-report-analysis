@@ -10,9 +10,13 @@ import (
 	"intelligent-daily-report-analysis/internal/skill"
 )
 
+var funcMap = template.FuncMap{
+	"join": strings.Join,
+}
+
 const reportTemplate = `# 周报 {{.WeekRange}}
-{{range .Report.Members}}
-## {{.Name}}
+{{range .Report.Projects}}
+## {{.Name}}{{if .Members}}（{{join .Members "、"}}）{{end}}
 {{range .Items}}- {{.}}
 {{end}}{{end}}
 ## 技术词汇表
@@ -32,19 +36,21 @@ const reportTemplate = `# 周报 {{.WeekRange}}
 {{- end}}`
 
 const userReportTemplate = `# {{.AuthorName}} 个人周报 {{.WeekRange}}
+{{range .Projects}}
+## {{.Name}}
 {{range .Items}}- {{.}}
-{{end}}`
+{{end}}{{end}}`
 
 type RenderInput struct {
 	WeekRange    string
 	Report       *analyzer.Report
-	SkillResults []skill.Result // custom skill outputs appended after the main report
+	SkillResults []skill.Result
 }
 
 type UserRenderInput struct {
 	WeekRange  string
 	AuthorName string
-	Items      []string
+	Projects   []analyzer.UserProjectGroup
 }
 
 type Reporter struct {
@@ -53,11 +59,11 @@ type Reporter struct {
 }
 
 func New() (*Reporter, error) {
-	tmpl, err := template.New("report").Parse(reportTemplate)
+	tmpl, err := template.New("report").Funcs(funcMap).Parse(reportTemplate)
 	if err != nil {
 		return nil, err
 	}
-	userTmpl, err := template.New("user-report").Parse(userReportTemplate)
+	userTmpl, err := template.New("user-report").Funcs(funcMap).Parse(userReportTemplate)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +76,6 @@ func (r *Reporter) Render(input RenderInput) (string, error) {
 		return "", err
 	}
 
-	// Append each successful custom skill result as a separate section.
 	for _, res := range input.SkillResults {
 		if res.Err != nil {
 			fmt.Fprintf(&buf, "\n\n---\n\n## %s\n\n> ⚠️ 分析失败：%v", res.Name, res.Err)

@@ -314,9 +314,22 @@ func (h *Handler) reportDetail(w http.ResponseWriter, r *http.Request) {
 
 // ---------- user reports list ----------
 
+// userReportGroup groups a member's reports together for the UI.
+type userReportGroup struct {
+	AuthorName string
+	Reports    []*storage.StoredUserReport
+}
+
 var tmplUserReports = template.Must(template.New("user-reports").Parse(`<!DOCTYPE html>
 <html lang="zh"><head><meta charset="UTF-8"><title>个人报告 - 日报分析</title>
-<style>` + sharedCSS + `</style></head>
+<style>` + sharedCSS + `
+.member-section { margin-bottom: 24px; }
+.member-header { font-size: 14px; font-weight: 600; color: #24292f; padding: 8px 12px;
+  background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px 6px 0 0;
+  border-bottom: none; }
+.member-header .count { font-weight: 400; color: #57606a; margin-left: 6px; font-size: 12px; }
+.member-table { border: 1px solid #d0d7de; border-radius: 0 0 6px 6px; overflow: hidden; }
+</style></head>
 <body>` + sharedNav + `
 <div class="container">
   {{if .Success}}<div class="alert alert-ok">✓ {{.Success}}</div>{{end}}
@@ -325,7 +338,7 @@ var tmplUserReports = template.Must(template.New("user-reports").Parse(`<!DOCTYP
   <div class="card">
     <h2>手动生成个人报告</h2>
     <p style="margin-bottom:12px;font-size:13px;color:#57606a">
-      留空则默认取近 7 天消息；指定日期范围可生成任意时段报告。
+      留空则默认取近 7 天消息；指定日期范围可生成任意时段报告。生成后仅保存至数据库，不会主动发送飞书消息。
     </p>
     <form action="/trigger/user-reports" method="post" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <input class="date-input" type="date" name="from" value="{{.DefaultFrom}}">
@@ -334,14 +347,16 @@ var tmplUserReports = template.Must(template.New("user-reports").Parse(`<!DOCTYP
       <button class="btn" type="submit">生成个人报告</button>
     </form>
   </div>
-  <div class="card">
-    {{if .Reports}}
+  {{if .Groups}}
+  {{range .Groups}}
+  <div class="member-section">
+    <div class="member-header">{{.AuthorName}}<span class="count">{{len .Reports}} 份报告</span></div>
+    <div class="member-table">
     <table>
-      <thead><tr><th>成员</th><th>报告周期</th><th>生成时间</th><th></th></tr></thead>
+      <thead><tr><th>报告周期</th><th>生成时间</th><th></th></tr></thead>
       <tbody>
       {{range .Reports}}
       <tr>
-        <td style="font-weight:500">{{.AuthorName}}</td>
         <td>{{.WeekStart.Format "2006-01-02"}} ~ {{.WeekEnd.Format "2006-01-02"}}</td>
         <td style="color:#57606a">{{.CreatedAt.Format "2006-01-02 15:04:05"}}</td>
         <td style="display:flex;gap:6px">
@@ -354,22 +369,38 @@ var tmplUserReports = template.Must(template.New("user-reports").Parse(`<!DOCTYP
       {{end}}
       </tbody>
     </table>
-    {{else}}<div class="empty">暂无个人报告，点击上方按钮生成。</div>{{end}}
+    </div>
   </div>
+  {{end}}
+  {{else}}<div class="card"><div class="empty">暂无个人报告，点击上方按钮生成。</div></div>{{end}}
 </div></body></html>`))
 
 func (h *Handler) userReportsList(w http.ResponseWriter, r *http.Request) {
 	reports, _ := h.store.ListAllUserReports(r.Context(), 200)
 	now := time.Now().In(h.loc)
+
+	// Group by author, preserving insertion order (reports are desc by created_at).
+	groupIndex := make(map[string]int)
+	var groups []userReportGroup
+	for _, rpt := range reports {
+		idx, ok := groupIndex[rpt.AuthorName]
+		if !ok {
+			idx = len(groups)
+			groupIndex[rpt.AuthorName] = idx
+			groups = append(groups, userReportGroup{AuthorName: rpt.AuthorName})
+		}
+		groups[idx].Reports = append(groups[idx].Reports, rpt)
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	tmplUserReports.Execute(w, struct {
-		Reports     []*storage.StoredUserReport
+		Groups      []userReportGroup
 		DefaultFrom string
 		DefaultTo   string
 		Success     string
 		Error       string
 	}{
-		Reports:     reports,
+		Groups:      groups,
 		DefaultFrom: now.AddDate(0, 0, -7).Format("2006-01-02"),
 		DefaultTo:   now.Format("2006-01-02"),
 		Success:     r.URL.Query().Get("ok"),

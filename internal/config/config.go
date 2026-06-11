@@ -20,21 +20,17 @@ type ServerConfig struct {
 }
 
 type FeishuConfig struct {
-	AppID             string   `yaml:"app_id"`
-	AppSecret         string   `yaml:"app_secret"`
-	VerificationToken string   `yaml:"verification_token"`
-	EncryptKey        string   `yaml:"encrypt_key"`
-	ReportChatID      string   `yaml:"report_chat_id"`
-	MonitoredChatIDs  []string `yaml:"monitored_chat_ids"` // groups to collect from; empty = all
+	AppID            string   `yaml:"app_id"`
+	AppSecret        string   `yaml:"app_secret"`
+	ReportChatID     string   `yaml:"report_chat_id"`
+	MonitoredChatIDs []string `yaml:"monitored_chat_ids"` // groups to collect from; empty = all
 }
 
 // LLMConfig configures the language model backend.
-// provider "anthropic" uses the Anthropic Messages API.
-// provider "openai"    uses the OpenAI Chat Completions API or any compatible endpoint
-//
-//	(DeepSeek, Qwen, Ollama, …) — set base_url accordingly.
+// provider "openai" uses the OpenAI Chat Completions API or any compatible endpoint
+// (DeepSeek, Qwen, Ollama, custom relay, …) — set base_url accordingly.
 type LLMConfig struct {
-	Provider  string `yaml:"provider"` // "anthropic" | "openai"
+	Provider  string `yaml:"provider"` // "openai"
 	APIKey    string `yaml:"api_key"`
 	Model     string `yaml:"model"`
 	BaseURL   string `yaml:"base_url"`   // optional: override for OpenAI-compatible endpoints

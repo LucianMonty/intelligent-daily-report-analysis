@@ -4,26 +4,25 @@ server:
 feishu:
   app_id: "cli_xxxxxxxxxxxxxxxx"
   app_secret: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-  verification_token: "xxxxxxxxxxxxxxxxxxxxxxxx"
-  encrypt_key: ""                  # optional; must match what is set in the developer console
   report_chat_id: "oc_xxxxxxxxxx"  # group chat to post weekly reports to
   monitored_chat_ids:              # collect messages only from these chats; leave empty to collect from all
     - "oc_xxxxxxxxxx"              # e.g. the daily-standup group chat ID
 
 # ── LLM backend ──────────────────────────────────────────────────────────────
-# provider: "anthropic"  →  Anthropic Messages API
-# provider: "openai"     →  OpenAI Chat Completions API or any compatible endpoint
+# provider: "openai"  →  OpenAI Chat Completions API or any compatible endpoint
 #
-# OpenAI-compatible examples:
+# Examples:
+#   OpenAI   : base_url: ""  (or omit)                          model: "gpt-4o"
 #   DeepSeek : base_url: "https://api.deepseek.com/v1"          model: "deepseek-chat"
 #   Qwen     : base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"  model: "qwen-plus"
 #   Ollama   : base_url: "http://localhost:11434/v1"             model: "llama3"  api_key: "ollama"
+#   Relay    : base_url: "https://your-relay.com/v1"             model: "..."
 # ─────────────────────────────────────────────────────────────────────────────
 llm:
-  provider: "anthropic"
-  api_key: "sk-ant-..."
-  model: "claude-sonnet-4-6"
-  base_url: ""        # leave empty to use the provider's default endpoint
+  provider: "openai"
+  api_key: "sk-..."
+  model: "gpt-4o"
+  base_url: ""        # leave empty for official OpenAI; set /v1 suffix for relays
   max_tokens: 4096    # default: 4096
 
 # ── Custom Skills ─────────────────────────────────────────────────────────────

@@ -2,63 +2,22 @@ package bot
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
-	larkcontact "github.com/larksuite/oapi-sdk-go/v3/service/contact/v3"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkdispatcher "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
 	"intelligent-daily-report-analysis/internal/collector"
+	"intelligent-daily-report-analysis/internal/names"
 )
-
-// ---------- Feishu event payload (schema 2.0) ----------
-
-type feishuEvent struct {
-	Schema string         `json:"schema"`
-	Header feishuHeader   `json:"header"`
-	Event  feishuMsgEvent `json:"event"`
-}
-
-type feishuHeader struct {
-	EventID   string `json:"event_id"`
-	EventType string `json:"event_type"`
-	Token     string `json:"token"`
-}
-
-// feishuMsgEvent matches the `event` body of im.message.receive_v1.
-type feishuMsgEvent struct {
-	Sender  feishuSender  `json:"sender"`
-	Message feishuMessage `json:"message"`
-}
-
-type feishuSender struct {
-	SenderID struct {
-		OpenID  string `json:"open_id"`
-		UserID  string `json:"user_id"`
-		UnionID string `json:"union_id"`
-	} `json:"sender_id"`
-	SenderType string `json:"sender_type"`
-}
-
-type feishuMessage struct {
-	MessageID   string `json:"message_id"`
-	ChatID      string `json:"chat_id"`
-	ChatType    string `json:"chat_type"`
-	MessageType string `json:"message_type"`
-	Content     string `json:"content"` // inner JSON, e.g. {"text":"..."} or post body
-	CreateTime  string `json:"create_time"`
-}
 
 // ---------- message content types ----------
 
@@ -67,10 +26,14 @@ type feishuTextContent struct {
 }
 
 // feishuPostContent is the content JSON for message_type == "post".
-// Feishu sends either zh_cn or en_us (or both); we prefer zh_cn.
+// Feishu sends either the language-wrapped format (zh_cn / en_us) or a flat
+// format {"title":"...","content":[[...]]} depending on the client / API version.
 type feishuPostContent struct {
 	ZhCn *feishuPostLang `json:"zh_cn"`
 	EnUs *feishuPostLang `json:"en_us"`
+	// Flat format (seen when a bot is @mentioned; no language key).
+	Title   string              `json:"title"`
+	Content [][]feishuPostBlock `json:"content"`
 }
 
 type feishuPostLang struct {
@@ -84,18 +47,24 @@ type feishuPostBlock struct {
 }
 
 // extractPostText extracts plain text from a Feishu rich-text (post) message.
-// It concatenates text/link blocks line by line, prefixed by the title if present.
+// It handles both the language-wrapped format and the flat format that Feishu
+// sends for @mention events.
 func extractPostText(content string) (string, error) {
 	var pc feishuPostContent
 	if err := json.Unmarshal([]byte(content), &pc); err != nil {
 		return "", fmt.Errorf("unmarshal post: %w", err)
 	}
+
+	// Prefer language-wrapped format; fall back to flat.
 	lang := pc.ZhCn
 	if lang == nil {
 		lang = pc.EnUs
 	}
+	if lang == nil && pc.Content != nil {
+		lang = &feishuPostLang{Title: pc.Title, Content: pc.Content}
+	}
 	if lang == nil {
-		return "", fmt.Errorf("post content has no language variant")
+		return "", fmt.Errorf("post content has no language variant (raw: %.200s)", content)
 	}
 
 	var sb strings.Builder
@@ -117,135 +86,145 @@ func extractPostText(content string) (string, error) {
 // ---------- Bot ----------
 
 type Bot struct {
+	appID     string
+	appSecret string
+
 	client         *lark.Client
 	collector      *collector.Collector
-	verToken       string
-	encryptKey     string
+	resolver       *names.Resolver
 	monitoredChats map[string]struct{} // empty means monitor all chats
-
-	nameCache nameCache
+	disp           *larkdispatcher.EventDispatcher
 
 	seenMu   sync.Mutex
 	seenEvts map[string]time.Time // event_id → received_at (TTL: 10 min)
 }
 
-func New(appID, appSecret, verificationToken, encryptKey string, monitoredChatIDs []string, col *collector.Collector) *Bot {
+func New(appID, appSecret string, monitoredChatIDs []string, col *collector.Collector) *Bot {
 	chats := make(map[string]struct{}, len(monitoredChatIDs))
 	for _, id := range monitoredChatIDs {
 		chats[id] = struct{}{}
 	}
-	return &Bot{
-		client:         lark.NewClient(appID, appSecret),
+	client := lark.NewClient(appID, appSecret)
+	b := &Bot{
+		appID:          appID,
+		appSecret:      appSecret,
+		client:         client,
 		collector:      col,
-		verToken:       verificationToken,
-		encryptKey:     encryptKey,
+		resolver:       names.New(client),
 		monitoredChats: chats,
-		nameCache:      nameCache{names: make(map[string]string)},
 		seenEvts:       make(map[string]time.Time),
 	}
+	// Long-connection mode: verification token and encrypt key are not used,
+	// so both parameters must be empty strings per the SDK requirement.
+	b.disp = larkdispatcher.NewEventDispatcher("", "").
+		OnP2MessageReceiveV1(b.handleMessageReceive)
+	return b
 }
 
-// ServeHTTP handles Feishu webhook events pushed via Event Subscription.
-// It acknowledges with 200 immediately to prevent retries, then processes asynchronously.
-func (b *Bot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "read body", http.StatusBadRequest)
-		return
+// Resolver exposes the bot's name resolver so callers (e.g. main) can use it
+// as the single source of truth for openID → display name.
+func (b *Bot) Resolver() *names.Resolver {
+	return b.resolver
+}
+
+// Client exposes the underlying Feishu API client for use by other components
+// (e.g. refresher) that share the same app credentials.
+func (b *Bot) Client() *lark.Client {
+	return b.client
+}
+
+// Start connects to Feishu via WebSocket long connection and blocks until ctx
+// is cancelled or a non-recoverable error occurs. The SDK reconnects automatically.
+func (b *Bot) Start(ctx context.Context) error {
+	wsClient := larkws.NewClient(b.appID, b.appSecret,
+		larkws.WithEventHandler(b.disp),
+		larkws.WithLogLevel(larkcore.LogLevelInfo),
+	)
+	return wsClient.Start(ctx)
+}
+
+// handleMessageReceive is called by the SDK dispatcher for every
+// im.message.receive_v1 event delivered over the WebSocket connection.
+func (b *Bot) handleMessageReceive(ctx context.Context, event *larkim.P2MessageReceiveV1) error {
+	if event.Event == nil || event.Event.Message == nil || event.Event.Sender == nil {
+		return nil
 	}
 
-	// Decrypt if encrypt_key is configured.
-	if b.encryptKey != "" {
-		body, err = b.decryptPayload(body)
-		if err != nil {
-			log.Printf("bot: decrypt: %v", err)
-			http.Error(w, "decrypt failed", http.StatusBadRequest)
-			return
-		}
+	eventID := ""
+	if event.EventV2Base != nil && event.EventV2Base.Header != nil {
+		eventID = event.EventV2Base.Header.EventID
 	}
 
-	// URL verification handshake (sent once when registering the webhook).
-	var challenge struct {
-		Challenge string `json:"challenge"`
-		Token     string `json:"token"`
-		Type      string `json:"type"`
-	}
-	if json.Unmarshal(body, &challenge) == nil && challenge.Type == "url_verification" {
-		if b.verToken != "" && challenge.Token != b.verToken {
-			http.Error(w, "invalid token", http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"challenge": challenge.Challenge})
-		return
-	}
-
-	var event feishuEvent
-	if err := json.Unmarshal(body, &event); err != nil {
-		http.Error(w, "parse event", http.StatusBadRequest)
-		return
-	}
-
-	// Verify token on every event.
-	if b.verToken != "" && event.Header.Token != b.verToken {
-		http.Error(w, "invalid token", http.StatusUnauthorized)
-		return
-	}
-
-	// ACK immediately — Feishu retries if it doesn't see 200 within 3 s.
-	w.WriteHeader(http.StatusOK)
-
-	if event.Header.EventType != "im.message.receive_v1" {
-		return
-	}
-
-	// Deduplicate: Feishu may deliver the same event_id more than once on retry.
-	if b.markSeen(event.Header.EventID) {
-		return
+	// Deduplicate: the SDK may re-deliver on reconnect.
+	if eventID != "" && b.markSeen(eventID) {
+		log.Printf("bot: duplicate event_id %s, skipping", eventID)
+		return nil
 	}
 
 	msg := event.Event.Message
+	sender := event.Event.Sender
+
+	chatID := derefStr(msg.ChatId)
+	msgType := derefStr(msg.MessageType)
+	content := derefStr(msg.Content)
+
+	log.Printf("bot: received message event_id=%s chat=%s type=%s", eventID, chatID, msgType)
 
 	// Only collect from explicitly configured chats; empty list = accept all.
 	if len(b.monitoredChats) > 0 {
-		if _, ok := b.monitoredChats[msg.ChatID]; !ok {
-			return
+		if _, ok := b.monitoredChats[chatID]; !ok {
+			log.Printf("bot: skip message from unmonitored chat %s (monitored: %v)", chatID, monitoredKeys(b.monitoredChats))
+			return nil
 		}
 	}
 
 	// Extract plain text from supported message types.
 	var text string
-	switch msg.MessageType {
+	var err error
+	switch msgType {
 	case "text":
 		var tc feishuTextContent
-		if err := json.Unmarshal([]byte(msg.Content), &tc); err != nil {
-			log.Printf("bot: parse text content: %v", err)
-			return
+		if err = json.Unmarshal([]byte(content), &tc); err != nil {
+			return fmt.Errorf("parse text content: %w", err)
 		}
 		text = tc.Text
 	case "post":
-		text, err = extractPostText(msg.Content)
+		text, err = extractPostText(content)
 		if err != nil {
-			log.Printf("bot: parse post content: %v", err)
-			return
+			return fmt.Errorf("parse post content: %w", err)
 		}
 	default:
-		return
+		log.Printf("bot: skip unsupported message type %q in chat %s", msgType, chatID)
+		return nil
 	}
 
-	// Resolve display name from open_id via Contact API (cached).
-	openID := event.Event.Sender.SenderID.OpenID
-	authorName := b.resolveName(r.Context(), openID)
+	openID := ""
+	if sender.SenderId != nil && sender.SenderId.OpenId != nil {
+		openID = *sender.SenderId.OpenId
+	}
 
-	if err := b.collector.Ingest(r.Context(), collector.IncomingMessage{
+	// Warm the name cache for this chat in the background so the handler
+	// returns quickly and the SDK ACK reaches Feishu before its retry window.
+	// The first message from a new chat falls back to Contact API / open_id;
+	// subsequent messages hit the cache once PreloadChat finishes.
+	go b.resolver.PreloadChat(context.Background(), chatID)
+	authorName := b.resolver.Resolve(ctx, openID)
+
+	msgID := ""
+	if msg.MessageId != nil {
+		msgID = *msg.MessageId
+	}
+	if err := b.collector.Ingest(ctx, collector.IncomingMessage{
+		MessageID:  msgID,
 		AuthorID:   openID,
 		AuthorName: authorName,
 		Content:    text,
-		ChatID:     msg.ChatID,
-		MsgType:    msg.MessageType,
+		ChatID:     chatID,
+		MsgType:    msgType,
 	}); err != nil {
 		log.Printf("bot: ingest: %v", err)
 	}
+	return nil
 }
 
 // SendDirectMessage sends a text message directly to a user by open_id.
@@ -306,84 +285,19 @@ func (b *Bot) markSeen(eventID string) bool {
 	return false
 }
 
-// resolveName looks up the display name for an open_id via the Contact API.
-// Falls back to the open_id itself on any error.
-func (b *Bot) resolveName(ctx context.Context, openID string) string {
-	if openID == "" {
-		return "unknown"
+// derefStr safely dereferences a *string, returning "" for nil.
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
 	}
-	if name, ok := b.nameCache.get(openID); ok {
-		return name
-	}
-
-	resp, err := b.client.Contact.User.Get(ctx,
-		larkcontact.NewGetUserReqBuilder().
-			UserId(openID).
-			UserIdType(larkcontact.UserIdTypeOpenId).
-			Build())
-	if err != nil || resp.Code != 0 || resp.Data == nil || resp.Data.User == nil || resp.Data.User.Name == nil {
-		return openID
-	}
-
-	name := *resp.Data.User.Name
-	b.nameCache.set(openID, name)
-	return name
+	return *s
 }
 
-// decryptPayload decrypts a Feishu AES-256-CBC encrypted event body.
-// Feishu key derivation: key = sha256(encryptKey), IV = first 16 bytes of ciphertext.
-func (b *Bot) decryptPayload(body []byte) ([]byte, error) {
-	var ep struct {
-		Encrypt string `json:"encrypt"`
+// monitoredKeys returns the keys of the monitored chats map as a slice (for logging).
+func monitoredKeys(m map[string]struct{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
 	}
-	if err := json.Unmarshal(body, &ep); err != nil || ep.Encrypt == "" {
-		return nil, fmt.Errorf("expected {\"encrypt\":\"...\"} payload")
-	}
-
-	raw, err := base64.StdEncoding.DecodeString(ep.Encrypt)
-	if err != nil {
-		return nil, fmt.Errorf("base64 decode: %w", err)
-	}
-	if len(raw) < aes.BlockSize {
-		return nil, fmt.Errorf("ciphertext too short")
-	}
-
-	hash := sha256.Sum256([]byte(b.encryptKey))
-	block, err := aes.NewCipher(hash[:])
-	if err != nil {
-		return nil, fmt.Errorf("new cipher: %w", err)
-	}
-
-	iv, ciphertext := raw[:aes.BlockSize], raw[aes.BlockSize:]
-	cipher.NewCBCDecrypter(block, iv).CryptBlocks(ciphertext, ciphertext)
-
-	// Remove PKCS7 padding.
-	if len(ciphertext) == 0 {
-		return nil, fmt.Errorf("empty plaintext")
-	}
-	padLen := int(ciphertext[len(ciphertext)-1])
-	if padLen == 0 || padLen > aes.BlockSize || padLen > len(ciphertext) {
-		return nil, fmt.Errorf("invalid PKCS7 padding")
-	}
-	return ciphertext[:len(ciphertext)-padLen], nil
-}
-
-// ---------- name cache ----------
-
-type nameCache struct {
-	mu    sync.RWMutex
-	names map[string]string
-}
-
-func (c *nameCache) get(id string) (string, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	n, ok := c.names[id]
-	return n, ok
-}
-
-func (c *nameCache) set(id, name string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.names[id] = name
+	return keys
 }

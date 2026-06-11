@@ -13,18 +13,13 @@ type Provider interface {
 	Complete(ctx context.Context, system, user string) (string, error)
 }
 
-// New returns a Provider based on the config.
-// provider: "anthropic" uses the Anthropic Messages API.
-// provider: "openai"    uses any OpenAI-compatible Chat Completions API;
-//
-//	set base_url to redirect to DeepSeek, Qwen, Ollama, etc.
+// New returns an OpenAI-compatible Provider.
+// Set base_url to redirect to any compatible endpoint (DeepSeek, Qwen, Ollama, etc.).
 func New(cfg config.LLMConfig) (Provider, error) {
 	switch cfg.Provider {
-	case "anthropic":
-		return newAnthropic(cfg), nil
 	case "openai":
 		return newOpenAI(cfg), nil
 	default:
-		return nil, fmt.Errorf("unsupported llm provider %q (want \"anthropic\" or \"openai\")", cfg.Provider)
+		return nil, fmt.Errorf("unsupported llm provider %q (want \"openai\")", cfg.Provider)
 	}
 }

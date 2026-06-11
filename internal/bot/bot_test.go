@@ -1,71 +1,9 @@
 package bot
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
-	"io"
 	"testing"
 	"time"
 )
-
-// ---- decryptPayload ----
-
-// encrypt produces a Feishu-style AES-256-CBC encrypted payload for testing.
-func encrypt(key, plaintext string) (string, error) {
-	hash := sha256.Sum256([]byte(key))
-	block, err := aes.NewCipher(hash[:])
-	if err != nil {
-		return "", err
-	}
-	// PKCS7 pad
-	padLen := aes.BlockSize - len(plaintext)%aes.BlockSize
-	padded := make([]byte, len(plaintext)+padLen)
-	copy(padded, plaintext)
-	for i := len(plaintext); i < len(padded); i++ {
-		padded[i] = byte(padLen)
-	}
-
-	raw := make([]byte, aes.BlockSize+len(padded))
-	iv := raw[:aes.BlockSize]
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		return "", err
-	}
-	cipher.NewCBCEncrypter(block, iv).CryptBlocks(raw[aes.BlockSize:], padded)
-	return base64.StdEncoding.EncodeToString(raw), nil
-}
-
-func TestDecryptPayload(t *testing.T) {
-	const key = "test-encrypt-key"
-	const want = `{"schema":"2.0","header":{},"event":{}}`
-
-	ciphertext, err := encrypt(key, want)
-	if err != nil {
-		t.Fatalf("encrypt: %v", err)
-	}
-
-	payload, _ := json.Marshal(map[string]string{"encrypt": ciphertext})
-	b := &Bot{encryptKey: key}
-	got, err := b.decryptPayload(payload)
-	if err != nil {
-		t.Fatalf("decryptPayload: %v", err)
-	}
-	if string(got) != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestDecryptPayload_InvalidBase64(t *testing.T) {
-	b := &Bot{encryptKey: "key"}
-	payload, _ := json.Marshal(map[string]string{"encrypt": "!!!not-base64!!!"})
-	_, err := b.decryptPayload(payload)
-	if err == nil {
-		t.Error("expected error for invalid base64")
-	}
-}
 
 // ---- markSeen ----
 
